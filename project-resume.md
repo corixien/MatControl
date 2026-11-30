@@ -9,7 +9,7 @@ MatControl: Python 3 + PySide6 control center for Windows 10/11. A tray popup sl
 
 Plugins: Audio Split (default output plays directly, other outputs get delayed copies via WASAPI loopback, PyAudioWPatch), Netzwerk (state from psutil, restart of the up adapters through UAC), Claude Nutzung (2x1 tile, weekly Claude limit, reset countdown, daily-target line, last value cached as "(alt)" on failed fetches).
 
-Removed when the app moved to Windows: Update (dnf/flatpak) and the System tile (CPU/RAM/network, psutil). Everything Linux (KWin script, pkexec, nmcli, pulse, /proc, install.sh) is gone.
+Removed when the app moved to Windows: Update (dnf/flatpak). System tile (CPU/RAM/network, psutil, 2x2 pinned top right) is back. Everything Linux (KWin script, pkexec, nmcli, pulse, /proc, install.sh) is gone.
 
 ## 2. Must read before any change
 1. `AGENTS.md` - commands, layout, conventions, roadmap.

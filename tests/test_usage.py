@@ -47,8 +47,8 @@ def test_pace_target():
 def test_tile_follows_the_other_tiles():
     plugins, errors = discover()
     placed = place_tiles(plugins)
-    assert not errors and placed["audiosplit"] == (0, 0) and placed["network"] == (0, 2)
-    assert placed["usage"] == (1, 0)  # second row, after the 2x1 tiles of the first row
+    assert not errors and placed["system"] == (0, 2) and placed["audiosplit"] == (0, 0)
+    assert placed["network"] == (1, 0) and placed["usage"] == (2, 0)  # the 2x1 tiles flow down the left column
 
 
 def make_ctx(tmp_path):

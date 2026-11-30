@@ -5,6 +5,7 @@ Small control center for Windows 10/11. A popup from the tray, a home page of ti
 Plugins:
 
 - Audio Split: play the sound of the default output on other outputs too, each with its own delay. Choose the outputs, volume and delay per output (ms), so devices with different latency, e.g. wired and Bluetooth, play in sync. The default output keeps playing directly; no virtual cable needed.
+- System: view-only 2x2 tile with CPU, RAM and network speed (psutil). A click opens the Task Manager.
 - Netzwerk: shows the connection state; click the icon to restart all active network adapters. Windows asks for administrator rights (UAC).
 - Claude Nutzung: 2x1 tile with the weekly Claude limit used so far (claude.ai and Claude Code together), the time until reset, and a thin line in the bar at the daily target (14.3 % per started day of the week, counted from the weekly reset). The last value is remembered and shown with "(alt)" when a fetch fails. If Claude Code is logged out, run `claude auth login`; a click on the tile starts the sign-in in a console window. A click on a logged-in tile opens Claude Desktop.
 
