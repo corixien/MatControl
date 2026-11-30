@@ -39,7 +39,7 @@ class Plugin:
 
     id: str = ""  # unique, lowercase, used as config key
     name: str = ""  # German label on the home tile and detail header
-    icon: str = "applications-system"  # freedesktop theme icon name
+    icon: str = "settings"  # name of an SVG in matcontrol/data/icons
     order: int = 100  # tile position, lower first
     tile_cells: tuple[int, int] = (2, 1)  # tile size in grid cells (width, height); the grid has 4 columns
     tile_pin: str | None = None  # "top-right" pins a tile to that corner, the other tiles flow around it

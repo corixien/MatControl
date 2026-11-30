@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
+from conftest import wait
 from matcontrol.config import Config
 from matcontrol.plugin_base import Plugin, PluginContext
 from matcontrol.plugin_loader import discover
@@ -52,6 +53,14 @@ def test_config_roundtrip(tmp_path):
     cfg.plugin("x")["a"] = 1
     cfg.save()
     assert Config(tmp_path / "c.json").plugin("x") == {"a": 1}
+
+
+def test_config_lives_in_appdata_on_windows(tmp_path, monkeypatch):
+    from matcontrol.config import config_path
+
+    monkeypatch.delenv("MATCONTROL_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert config_path() == tmp_path / "MatControl" / "config.json"
 
 
 def test_config_corrupt_file_is_empty(tmp_path):
@@ -131,6 +140,32 @@ def test_window_home_navigation(qapp, tmp_path):
     assert window.stack.currentWidget() is window.pages["plain"]
     window.pages["plain"].back.emit()
     assert window.stack.currentIndex() == 0
+
+
+def test_popup_sits_above_the_taskbar_corner(qapp, tmp_path):
+    from PySide6.QtGui import QGuiApplication
+
+    window = MainWindow(Config(tmp_path / "c.json"), [Toggler()], [], popup=True)
+    window._place()
+    area = QGuiApplication.primaryScreen().availableGeometry()
+    assert not window._from_top  # a taskbar at the bottom is the usual case
+    assert window.x() + window.width() <= area.right() + 1
+    assert window.y() + window.height() <= area.bottom() + 1
+    assert window._hidden_y() > 0  # slides up from below
+
+
+def test_metric_text_changes_never_resize_the_row(qapp):
+    from matcontrol.widgets import MetricRow
+
+    row = MetricRow("Claude Woche")
+    row.resize(300, 40)
+    row.show()
+    row.show_value("1 %", 0.01)
+    wait(50)
+    width = row.width()
+    row.show_value("99.999.999 % langer Text", 0.99, left="Reset in 12d 23h")
+    wait(50)
+    assert row.width() == width
 
 
 def test_popup_slides_in_and_out(qapp, tmp_path):

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+CREDENTIALS = Path.home() / ".claude" / ".credentials.json"  # Claude Code keeps its login here on Windows too
 URL = "https://api.anthropic.com/api/oauth/usage"
 TIMEOUT_S = 15
 WEEK_S = 7 * 86400

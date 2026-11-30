@@ -1,38 +1,41 @@
 # AGENTS.md
 
-MatControl: Python 3 + PySide6 control center (tray popup that slides down under the top panel) for Fedora/KDE. Home page of Samsung-style tiles, one plugin per tile. UI language German. Public repo (`corixien/MatControl`), no secrets.
+MatControl: Python 3 + PySide6 control center for Windows 10/11. Tray popup that slides up from the taskbar corner. Home page of Samsung-style tiles, one plugin per tile. UI language German. Public repo (`corixien/MatControl`), no secrets.
 
 ## Commands
 
-- Setup: `python3 -m venv --system-site-packages .venv && .venv/bin/pip install -r requirements-dev.txt`
-- Run: `.venv/bin/python -m matcontrol` (`--minimized` = tray only, `--window` = normal window)
-- Test: `.venv/bin/python -m pytest` (headless, `QT_QPA_PLATFORM=offscreen` set in `tests/conftest.py`)
-- Install as program: `./install.sh` (`--uninstall`, `--no-autostart`, `--no-kwin`, `--no-deps`): launcher `~/.local/bin/matcontrol`, `.desktop` + autostart entries (absolute icon path), icon, KWin script. After code changes the running instance must be restarted: `pkill -f "[p]ython -m matcontrol"` (the bracket keeps the pattern from matching the calling shell), then `setsid -f ~/.local/bin/matcontrol --minimized`.
-- KWin placement script: `kwin/install.sh` (`--uninstall`). Puts the popup top right, `GAP_TOP` px under the top panel. It swaps the running script (KWin does not reload an upgraded one by itself), so rerun it after every edit of `kwin/matcontrol-popup/contents/code/main.js`.
-- Git: push straight to `main`, never open PRs. The stored libsecret credential is stale, so push with `git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin main`.
+- Setup: `powershell -ExecutionPolicy Bypass -File .\install.ps1` (creates `.venv`, Start menu entry, autostart; `-NoAutostart`, `-NoDeps`, `-Uninstall`)
+- Run from the repo: `.venv\Scripts\python -m matcontrol` (`--minimized` = tray only, `--window` = normal window)
+- Test: `.venv\Scripts\python -m pytest` (headless, `QT_QPA_PLATFORM=offscreen` set in `tests/conftest.py`)
+- After code changes the running instance must be restarted: quit it from the tray menu ("Beenden"), then start `.venv\Scripts\pythonw.exe MatControl.pyw --minimized`.
+- Git: push straight to `main`, never open PRs. If a push is refused by a stale stored credential, use `git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin main`.
 
 ## Layout
 
-- `matcontrol/app.py` entry, tray (icon as pixmaps, no theme name), single instance via local socket `/tmp/matcontrol`. `window.py` popup window, slide animation, 4-column home grid (`place_tiles`) + detail pages. `widgets.py` animated Card, Tile, Switch, Slider, Button, IconButton, DetailPage, PageStack, Fader. `theme.py` colors (base color #1a242f, all other colors derived from its hue) + stylesheet. `plugin_base.py` plugin API. `plugin_loader.py` discovery. `config.py` JSON config. `tasks.py` `run_in_thread`. `runner.py` CommandRunner (pkexec + live output, shared by Update and Network). `sysstats.py` /proc parsing + Sampler. `data/matcontrol.svg` app icon.
+- `MatControl.pyw` starts the app without a console window (Start menu, autostart). `install.ps1` installs it.
+- `matcontrol/app.py` entry, tray, single instance via a local socket (named pipe on Windows). `window.py` popup window, slide animation, placement at the taskbar corner (`_place`), 4-column home grid (`place_tiles`) + detail pages. `widgets.py` animated Card, Tile, Switch, Slider, Button, IconButton, DetailPage, PageStack, Fader, Meter, MetricRow, `icon_for`. `icons.py` renders SVG files with QtSvg (the SVG image plugin is not always installed). `theme.py` colors (base color #1a242f, all other colors derived from its hue) + stylesheet. `plugin_base.py` plugin API. `plugin_loader.py` discovery. `config.py` JSON config in `%APPDATA%\MatControl`. `tasks.py` `run_in_thread`.
+- `matcontrol/data/`: `matcontrol.svg` app icon, `matcontrol.ico` for the shortcut, `icons/*.svg` monochrome plugin icons (`speakers`, `network`, `settings`, `back`).
 - `matcontrol/plugins/*.py` one plugin each; `_`-prefixed files are ignored (`_example.py` is the template):
-  - `system.py` view-only 2x2 tile top right (CPU, RAM, network), no detail page, click opens the system monitor.
-  - `audiosplit.py` + `audio_backend.py` (pulsectl; null-sink `matcontrol_split` + one loopback per device, loopback latency = per-device delay).
-  - `update.py` + `updates.py` (dnf check-update + flatpak; command via `pkexec sh -c` with live log).
-  - `network.py` + helper module `matcontrol/network.py` (nmcli state; restart = `systemctl stop NetworkManager; systemctl start NetworkManager` via pkexec).
-  - `usage.py` + `matcontrol/usage.py` 2x1 tile (order 40, flows into the cell under System), weekly Claude limit, reset countdown and a bar line at the daily target (14.3 % x started days since the reset); last value cached in `ctx.settings` ("(alt)" when the fetch fails; short error text in the tile, hint as tooltip; retry after 30 s, 5 min after throttling; blank token = logged out, `claude auth login`) from `api.anthropic.com/api/oauth/usage` with the Claude Code OAuth token (read only, never refreshed/stored/logged), fetch in a worker thread at most every 5 min, click opens `claude-desktop`, or runs `claude auth login` in konsole when logged out/expired (`UsageError.login`).
+  - `audiosplit.py` + `audio_backend.py`: PyAudioWPatch (WASAPI). The default output is captured as a loopback and plays directly; each selected other output gets a copy, delayed by its own amount (queue per output, the delayed one waits until its buffer holds the delay), with a software volume. A silent keep-alive stream on the default output keeps Windows delivering the loopback. Every PortAudio call that opens or lists devices goes through `_lock`.
+  - `network.py` + helper `matcontrol/network.py`: state from psutil (an up adapter with an IPv4 address); restart of the up adapters through an elevated PowerShell (`Start-Process -Verb RunAs`, UAC). Exit code 1223 = UAC dismissed.
+  - `usage.py` + `matcontrol/usage.py`: 2x1 tile, weekly Claude limit, reset countdown and a bar line at the daily target (14.3 % x started days since the reset). Last value cached in `ctx.settings` ("(alt)" when a fetch fails). Fetches `api.anthropic.com/api/oauth/usage` with the Claude Code OAuth token from `%USERPROFILE%\.claude\.credentials.json` (read only, never refreshed/stored/logged), in a worker thread at most every 5 min. Click opens Claude Desktop (`claude-desktop` / `claude-desktop-msstore`), or runs `claude auth login` in a `cmd` window when logged out/expired (`UsageError.login`).
 - Adding a function: follow `HOWTOADDAFUNCTION.md`. Do not edit core files for that.
 
 ## Conventions
 
-- Root actions via `pkexec`, never `sudo`, never stored passwords.
-- External commands via `QProcess`; other blocking work (pulse, sockets, dnf) via `tasks.run_in_thread`. UI thread never blocks.
-- Tests that wait on worker threads use `tests/conftest.py:wait`, not `QTest.qWait` (it starves threads). `conftest` also disables automatic GC and collects between tests: GC inside a worker thread destroys Qt objects from the wrong thread and crashes the event loop.
+- Admin rights only through the Windows UAC prompt (see `matcontrol/network.py`), never stored passwords.
+- External commands via `subprocess` or `QProcess`; blocking work (audio, network, HTTP) via `tasks.run_in_thread`. UI thread never blocks.
+- PyAudioWPatch/PortAudio: never open or list devices from two threads at once (`audio_backend._lock`).
+- Tests that wait on worker threads use `tests/conftest.py:wait`, not `QTest.qWait` (it starves threads). Worker threads must not call Qt. `conftest` also disables automatic GC and collects between tests: GC inside a worker thread destroys Qt objects from the wrong thread and crashes the event loop.
+- Tests never touch real audio devices: `tests/test_audio.py` replaces the PyAudio instance with a fake (autouse fixture).
 - Everything animates (Fader); colors only from `theme.py`; flat tones, no gradients.
 - Layout stability: labels whose text changes (values, status lines) use `QSizePolicy.Ignored` horizontally, otherwise the text width resizes the tiles every update. No horizontal scrolling anywhere; scrollbars are hidden (wheel scrolling only, and only when the content does not fit).
 - Settings only through `ctx.settings` / `ctx.save()`.
+- Icons are bundled SVGs in `matcontrol/data/icons`; there is no icon theme on Windows.
 - No scope creep: no linter, no packaging, no new framework unless asked.
 
 ## Roadmap
 
-Done: skeleton, tray, plugin loader; Audio Split (with per-device delay); Update; Network; System tile, Claude usage tile; install as program (launcher, menu entry, autostart, icon); popup gap and KWin placement.
+Done: skeleton, tray, plugin loader; Audio Split (WASAPI, per-output delay); Network; Claude usage tile; Windows install (venv, Start menu entry, autostart minimized to the tray).
+Removed on the move to Windows: Update (dnf/flatpak) and the System tile.
 Open: nothing planned. Known: the user reported unspecified small bugs, ask which ones.

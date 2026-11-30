@@ -1,9 +1,9 @@
 import sys
-from types import SimpleNamespace
+import threading
+import time
 
+import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from conftest import wait
@@ -11,9 +11,10 @@ from matcontrol import audio_backend as audio
 from matcontrol.config import Config
 from matcontrol.plugin_base import PluginContext
 from matcontrol.plugins import audiosplit
-from matcontrol.widgets import Slider
 
-A, B, C = "sink_a", "sink_b", "sink_c"
+DEFAULT, B, C = "speaker-default", "speaker-b", "speaker-c"
+LOOPBACK = 10  # index of the loopback device of the default output
+SAMPLE = 0.5  # what the fake loopback delivers
 
 
 @pytest.fixture(scope="module")
@@ -21,269 +22,313 @@ def qapp():
     return QApplication.instance() or QApplication(sys.argv)
 
 
-class FakePulse:
-    """Just enough of pulsectl.Pulse for audio_backend."""
+class FakePyAudio:
+    """Just enough of PyAudioWPatch: three WASAPI outputs, a loopback of the default output, one MME device.
+    Streams count their blocks; output streams remember what they were given."""
 
-    def __init__(self, default=A):
-        self.default = default
-        self.sinks = [self._sink(n, f"Device {n}") for n in (A, B, C)]
-        self.modules = []
-        self.volumes = {}
-        self.next_index = 0
+    WASAPI, MME = 0, 1
 
-    @staticmethod
-    def _sink(name, description, volume=1.0):
-        return SimpleNamespace(name=name, description=description, volume=SimpleNamespace(value_flat=volume), mute=0)
+    def __init__(self):
+        self.devices = [
+            {"name": DEFAULT, "hostApi": self.WASAPI, "maxInputChannels": 0, "maxOutputChannels": 2, "defaultSampleRate": 44100.0},
+            {"name": B, "hostApi": self.WASAPI, "maxInputChannels": 0, "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+            {"name": C, "hostApi": self.WASAPI, "maxInputChannels": 0, "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+            {"name": "old driver", "hostApi": self.MME, "maxInputChannels": 0, "maxOutputChannels": 2, "defaultSampleRate": 48000.0},
+            {"name": f"{DEFAULT} [Loopback]", "hostApi": self.WASAPI, "maxInputChannels": 2, "maxOutputChannels": 0,
+             "defaultSampleRate": 44100.0, "isLoopbackDevice": True},
+        ]
+        self.default = 0
+        self.blocks = 0  # loopback blocks captured so far
+        self.writes: dict[int, list[tuple[int, np.ndarray]]] = {}
+        self.fail = set()  # device indexes that cannot be opened
 
-    def __call__(self, _client_name):
-        return self
+    def set_default(self, name):
+        self.default = next(i for i, d in enumerate(self.devices) if d["name"] == name)
 
-    def __enter__(self):
-        return self
+    def get_host_api_info_by_type(self, api):
+        return {"index": self.WASAPI, "defaultOutputDevice": self.default}
 
-    def __exit__(self, *exc):
-        return False
+    def get_device_count(self):
+        return len(self.devices)
 
-    def sink_list(self):
-        return list(self.sinks)
+    def get_device_info_by_index(self, index):
+        return dict(self.devices[index], index=index)
 
-    def server_info(self):
-        return SimpleNamespace(default_sink_name=self.default)
+    def get_wasapi_loopback_analogue_by_index(self, index):
+        return dict(self.devices[4], index=LOOPBACK)  # the loopback of the default output, whichever it is
 
-    def module_list(self):
-        return list(self.modules)
-
-    def module_load(self, name, args):
-        self.next_index += 1
-        self.modules.append(SimpleNamespace(index=self.next_index, name=name, argument=args))
-        if name in (audio.NULL_MODULE, audio.LEGACY_COMBINE_MODULE):
-            self.sinks.append(self._sink(audio.SINK_NAME, audio.DESCRIPTION))
-        return self.next_index
-
-    def module_unload(self, index):
-        gone = next(m for m in self.modules if m.index == index)
-        self.modules = [m for m in self.modules if m.index != index]
-        if gone.name in (audio.NULL_MODULE, audio.LEGACY_COMBINE_MODULE):
-            self.sinks = [s for s in self.sinks if s.name != audio.SINK_NAME]
-
-    def sink_default_set(self, name):
-        self.default = name
-
-    def get_sink_by_name(self, name):
-        return next(s for s in self.sinks if s.name == name)
-
-    def volume_set_all_chans(self, sink, value):
-        self.volumes[sink.name] = value
+    def open(self, **kwargs):
+        index = kwargs["input_device_index"] if kwargs.get("input") else kwargs["output_device_index"]
+        if index in self.fail:
+            raise OSError("device unplugged")
+        return FakeStream(self, kwargs)
 
 
-@pytest.fixture
-def pulse(monkeypatch):
-    fake = FakePulse()
-    monkeypatch.setattr(audio.pulsectl, "Pulse", fake)
+class FakeStream:
+    def __init__(self, pa, kwargs):
+        self.pa = pa
+        self.is_input = bool(kwargs.get("input"))
+        self.index = kwargs["input_device_index"] if self.is_input else kwargs["output_device_index"]
+        self.frames = kwargs["frames_per_buffer"]
+
+    def read(self, frames, exception_on_overflow=False):
+        time.sleep(0.002)
+        self.pa.blocks += 1
+        return np.full(frames * 2, SAMPLE, dtype=np.float32).tobytes()
+
+    def write(self, data):
+        time.sleep(0.002)
+        samples = np.frombuffer(data, dtype=np.float32)
+        self.pa.writes.setdefault(self.index, []).append((self.pa.blocks, samples))
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def fake_audio(monkeypatch):
+    """Every test gets the fake audio system: no test may touch the real sound devices."""
+    fake = FakePyAudio()
+    monkeypatch.setattr(audio, "_instance", lambda: fake)
     return fake
 
 
-def loopbacks(pulse):
-    return [m for m in pulse.modules if m.name == audio.LOOPBACK_MODULE]
+def wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        wait(10)
+    return predicate()
 
 
-def latency_of(module):
-    return int(module.argument.split("latency_msec=")[1].split()[0])
+def played(fake, name):
+    index = next(i for i, d in enumerate(fake.devices) if d["name"] == name)
+    return fake.writes.get(index, [])
 
 
-def test_snapshot_hides_the_virtual_output(pulse):
-    audio.enable({A: 0, B: 0})
+def test_delay_is_converted_to_blocks_and_clamped():
+    assert audio.delay_blocks(0) == 0
+    assert audio.delay_blocks(100) == 10  # 100 ms at 10 ms per block
+    assert audio.delay_blocks(-5) == 0
+    assert audio.delay_blocks(99999) == audio.delay_blocks(audio.MAX_DELAY_MS)
+
+
+def test_snapshot_lists_wasapi_outputs_only_and_the_default(fake_audio):
     snap = audio.snapshot()
-    assert snap.active and [d.name for d in snap.devices] == [A, B, C]
+    assert [d.id for d in snap.outputs] == [DEFAULT, B, C]
+    assert snap.default == audio.Device(DEFAULT, DEFAULT)
+    fake_audio.set_default(B)
+    assert audio.snapshot().default.id == B
 
 
-def test_enable_builds_null_sink_and_a_loopback_per_device(pulse):
-    previous = audio.enable({B: 0, C: 120})
-    assert previous == A and pulse.default == audio.SINK_NAME
-    assert [m.name for m in pulse.modules][0] == audio.NULL_MODULE
-    by_device = {m.argument.split("sink=")[1].split()[0]: latency_of(m) for m in loopbacks(pulse)}
-    assert by_device == {B: audio.BASE_LATENCY_MS, C: audio.BASE_LATENCY_MS + 120}
-    assert all(f"source={audio.SINK_NAME}.monitor" in m.argument for m in loopbacks(pulse))
+def test_identical_device_names_get_unique_ids(fake_audio):
+    fake_audio.devices.append(dict(fake_audio.devices[1]))  # a second identical device
+    ids = [d.id for d in audio.snapshot().outputs]
+    assert ids[1] == B and ids[-1] == f"{B} #2"
 
 
-def test_delay_is_clamped(pulse):
-    audio.enable({A: 99999, B: -5})
-    assert sorted(latency_of(m) for m in loopbacks(pulse)) == [
-        audio.BASE_LATENCY_MS,
-        audio.BASE_LATENCY_MS + audio.MAX_DELAY_MS,
-    ]
+def test_resampler_keeps_the_level_and_the_length():
+    resampler = audio.Resampler(44100, 48000)
+    total = 0
+    for _ in range(20):
+        out = resampler.process(np.full((441, 2), 0.5, dtype=np.float32))
+        assert np.allclose(out, 0.5)
+        total += len(out)
+    assert abs(total - 20 * 441 * 48000 / 44100) <= 2
+    same = audio.Resampler(48000, 48000)
+    block = np.ones((480, 2), dtype=np.float32)
+    assert same.process(block) is block
 
 
-def test_enable_twice_rebuilds_and_keeps_no_previous(pulse):
-    audio.enable({A: 0, B: 0})
-    assert audio.enable({A: 0, C: 0}) is None
-    assert len(loopbacks(pulse)) == 2 and sum(m.name == audio.NULL_MODULE for m in pulse.modules) == 1
+def test_split_copies_the_default_output_with_its_gain(fake_audio):
+    split = audio.Split()
+    split.start(DEFAULT, {B: 0}, {B: 0.5})
+    assert split.running and split.source_id == DEFAULT
+    assert wait_until(lambda: len(played(fake_audio, B)) > 5)
+    split.stop()
+    assert not split.running and split.error is None
+    assert np.allclose(played(fake_audio, B)[0][1], 0.25)  # 0.5 captured at gain 0.5
 
 
-def test_enable_replaces_a_legacy_combine_sink(pulse):
-    pulse.module_load(audio.LEGACY_COMBINE_MODULE, f"sink_name={audio.SINK_NAME} slaves={A},{B}")
-    audio.enable({A: 0, B: 0})
-    assert not [m for m in pulse.modules if m.name == audio.LEGACY_COMBINE_MODULE]
+def test_gain_changes_apply_live(fake_audio):
+    split = audio.Split()
+    split.start(DEFAULT, {B: 0}, {B: 1.0})
+    assert wait_until(lambda: len(played(fake_audio, B)) > 2)
+    split.set_gain(B, 0.2)
+    count = len(played(fake_audio, B))
+    assert wait_until(lambda: len(played(fake_audio, B)) > count + 3)
+    split.stop()
+    assert np.allclose(played(fake_audio, B)[-1][1], 0.1)
 
 
-def test_set_delay_reloads_only_that_device(pulse):
-    audio.enable({A: 0, B: 0})
-    untouched = next(m for m in loopbacks(pulse) if f"sink={A} " in m.argument)
-    audio.set_delay(B, 200)
-    by_device = {m.argument.split("sink=")[1].split()[0]: latency_of(m) for m in loopbacks(pulse)}
-    assert by_device == {A: audio.BASE_LATENCY_MS, B: audio.BASE_LATENCY_MS + 200}
-    assert untouched in pulse.modules
+def test_delayed_output_plays_audio_captured_earlier(fake_audio):
+    split = audio.Split()
+    split.start(DEFAULT, {B: 0, C: 200}, {})  # C is 200 ms behind
+    assert wait_until(lambda: len(played(fake_audio, C)) > 3)
+    split.stop()
+    first_b = played(fake_audio, B)[0][0]  # loopback blocks captured when B played its first block
+    first_c = played(fake_audio, C)[0][0]
+    assert first_c - first_b >= audio.delay_blocks(200) - 5
 
 
-def test_set_delay_does_nothing_while_split_is_off(pulse):
-    audio.set_delay(A, 100)
-    assert not pulse.modules
+def test_keep_alive_plays_silence_on_the_default_output(fake_audio):
+    split = audio.Split()
+    split.start(DEFAULT, {B: 0}, {})
+    assert wait_until(lambda: len(played(fake_audio, DEFAULT)) > 2)
+    split.stop()
+    assert all(not samples.any() for _, samples in played(fake_audio, DEFAULT))
 
 
-def test_disable_restores_default_and_removes_everything(pulse):
-    previous = audio.enable({A: 0, B: 50})
-    audio.disable(previous)
-    assert pulse.default == A and not pulse.modules and not audio.snapshot().active
+def test_stop_without_start_and_restart_are_harmless(fake_audio):
+    split = audio.Split()
+    split.stop()
+    split.start(DEFAULT, {B: 0}, {})
+    split.start(DEFAULT, {C: 0}, {})  # rebuilds
+    assert split.running
+    split.stop()
+    assert not split.running
 
 
-def test_set_volume_is_clamped(pulse):
-    audio.set_volume(A, 1.7)
-    audio.set_volume(B, -1)
-    assert pulse.volumes == {A: 1.0, B: 0.0}
-
-
-def test_enable_without_devices_is_an_error(pulse):
+def test_start_needs_an_output():
     with pytest.raises(audio.AudioError):
-        audio.enable({})
+        audio.Split().start(DEFAULT, {}, {})
 
 
-def test_unreachable_server_becomes_audio_error(monkeypatch):
-    def broken(_name):
-        raise audio.pulsectl.PulseError("no server")
+def test_start_refuses_a_source_that_is_not_the_default(fake_audio):
+    with pytest.raises(audio.AudioError, match="Standardgerät"):
+        audio.Split().start(B, {C: 0}, {})
 
-    monkeypatch.setattr(audio.pulsectl, "Pulse", broken)
-    with pytest.raises(audio.AudioError):
+
+def test_unplugged_output_stops_the_split_with_an_error(fake_audio):
+    fake_audio.fail.add(1)  # B
+    split = audio.Split()
+    split.start(DEFAULT, {B: 0}, {})
+    assert wait_until(lambda: not split.running)
+    assert "unplugged" in split.error
+    split.stop()
+
+
+def test_audio_system_error_becomes_audio_error(monkeypatch):
+    def broken():
+        raise OSError("no audio service")
+
+    monkeypatch.setattr(audio, "_instance", broken)
+    with pytest.raises(audio.AudioError, match="no audio service"):
         audio.snapshot()
 
 
-def make_plugin(tmp_path):
-    return audiosplit.AudioSplitPlugin(), PluginContext(Config(tmp_path / "c.json"), "audiosplit")
+# plugin
 
-
-def test_plugin_needs_two_devices_before_it_switches_on(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    plugin.tile_active(ctx)
+def make_plugin(tmp_path, monkeypatch, default=DEFAULT, outputs=(DEFAULT, B, C)):
+    state = {"snap": audio.Snapshot(tuple(audio.Device(d, d) for d in outputs), audio.Device(default, default))}
+    monkeypatch.setattr(audio, "snapshot", lambda: state["snap"])
+    plugin = audiosplit.AudioSplitPlugin()
+    ctx = PluginContext(Config(tmp_path / "c.json"), "audiosplit")
+    plugin.refresh(ctx)
     wait(150)
-    plugin.set_selected(ctx, A, True)
+    return plugin, ctx, state
+
+
+def test_copies_exclude_the_default_output_and_unknown_devices(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
+    plugin.set_selected(ctx, DEFAULT, True)
+    plugin.set_selected(ctx, "gone", True)
+    plugin.set_selected(ctx, B, True)
+    assert [d.id for d in plugin.copies(ctx)] == [B]
+
+
+def test_toggle_needs_a_copy_before_it_switches_on(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
     plugin.toggle(ctx)
-    wait(150)
-    assert not pulse.modules
-    assert plugin.tile_subtitle(ctx) == "2 Geräte wählen"
+    wait(100)
+    assert not plugin.split.running
+    assert plugin.tile_subtitle(ctx) == "Gerät wählen"
 
 
-def test_plugin_toggle_on_and_off(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    plugin.tile_active(ctx)
-    wait(150)
-    plugin.set_selected(ctx, A, True)
+def test_toggle_on_and_off(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
     plugin.set_selected(ctx, B, True)
     plugin.toggle(ctx)
     assert plugin.tile_active(ctx) is True  # optimistic while the worker runs
     wait(300)
-    assert pulse.default == audio.SINK_NAME and plugin.snapshot.active
-    assert plugin.tile_subtitle(ctx) == "Aktiv auf 2 Geräten"
-    assert ctx.settings["previous_default"] == A
+    assert plugin.split.running and plugin.split.source_id == DEFAULT
+    assert plugin.tile_subtitle(ctx) == "Aktiv: Standard + 1 Gerät"
     plugin.toggle(ctx)
-    wait(300)
-    assert pulse.default == A and not plugin.snapshot.active
+    assert wait_until(lambda: not plugin.split.running)
+    assert plugin.tile_active(ctx) is False
 
 
-def test_changing_selection_while_active_rebuilds(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    plugin.tile_active(ctx)
-    wait(150)
-    plugin.set_selected(ctx, A, True)
+def test_selection_change_while_on_rebuilds_or_stops(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
     plugin.set_selected(ctx, B, True)
     plugin.toggle(ctx)
     wait(300)
     plugin.set_selected(ctx, C, True)
-    wait(300)
-    assert len(loopbacks(pulse)) == 3
-    plugin.set_selected(ctx, A, False)
+    assert wait_until(lambda: plugin.split.running and {d.id for d in plugin.copies(ctx)} == {B, C})
     plugin.set_selected(ctx, B, False)
     plugin.set_selected(ctx, C, False)
-    wait(500)
-    assert not pulse.modules and pulse.default == A
+    assert wait_until(lambda: not plugin.split.running)
 
 
-def test_detail_page_lists_devices_and_sets_volume(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    page = plugin.create_widget(ctx)
-    page.show()
-    wait(200)
-    assert list(page.rows) == [A, B, C]
-    page.rows[A].slider.user_changed.emit(40)
-    wait(300)
-    assert pulse.volumes[A] == pytest.approx(0.4)
-
-
-def test_slider_click_sets_value_and_emits(qapp):
-    slider = Slider()
-    slider.resize(209, 26)
-    slider.show()
-    seen = []
-    slider.user_changed.connect(seen.append)
-    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(104, 13))
-    assert 45 <= slider.value() <= 55 and seen
-    slider.setValue(20)  # programmatic: no user_changed
-    assert len(seen) == 1
-
-
-def test_plugin_delay_is_stored_and_used_when_switching_on(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    plugin.tile_active(ctx)
-    wait(150)
-    plugin.set_selected(ctx, A, True)
+def test_delay_and_volume_are_stored_and_used(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
     plugin.set_selected(ctx, B, True)
     plugin.set_delay(ctx, B, 140)
+    plugin.set_volume(ctx, B, 0.3)
     plugin.toggle(ctx)
     wait(300)
-    by_device = {m.argument.split("sink=")[1].split()[0]: latency_of(m) for m in loopbacks(pulse)}
-    assert by_device == {A: audio.BASE_LATENCY_MS, B: audio.BASE_LATENCY_MS + 140}
+    assert ctx.settings["delays"][B] == 140 and ctx.settings["volumes"][B] == 0.3
+    assert plugin.split._gains[B] == pytest.approx(0.3)
+    plugin.set_delay(ctx, B, 60)  # running: applied by rebuilding the copy
+    assert wait_until(lambda: plugin.split.running)
+    assert ctx.settings["delays"][B] == 60
+    plugin.toggle(ctx)
+    wait(200)
 
 
-def test_plugin_delay_change_applies_live(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
-    plugin.tile_active(ctx)
-    wait(150)
-    plugin.set_selected(ctx, A, True)
+def test_default_output_change_moves_the_split(qapp, tmp_path, monkeypatch, fake_audio):
+    plugin, ctx, state = make_plugin(tmp_path, monkeypatch)
+    plugin.set_selected(ctx, B, True)
+    plugin.set_selected(ctx, C, True)
+    plugin.toggle(ctx)
+    wait(300)
+    fake_audio.set_default(B)  # the user changed the default output in Windows
+    state["snap"] = audio.Snapshot(state["snap"].outputs, audio.Device(B, B))
+    plugin.refresh(ctx)
+    assert wait_until(lambda: plugin.split.running and plugin.split.source_id == B)
+    assert [d.id for d in plugin.copies(ctx)] == [C]  # B is the default now, so it is no copy target any more
+    plugin.toggle(ctx)
+    wait(200)
+
+
+def test_losing_all_copies_stops_the_split(qapp, tmp_path, monkeypatch, fake_audio):
+    plugin, ctx, state = make_plugin(tmp_path, monkeypatch)
     plugin.set_selected(ctx, B, True)
     plugin.toggle(ctx)
     wait(300)
-    plugin.set_delay(ctx, A, 80)
-    wait(300)
-    by_device = {m.argument.split("sink=")[1].split()[0]: latency_of(m) for m in loopbacks(pulse)}
-    assert by_device[A] == audio.BASE_LATENCY_MS + 80
-    assert ctx.settings["delays"][A] == 80
+    fake_audio.set_default(B)
+    state["snap"] = audio.Snapshot(state["snap"].outputs, audio.Device(B, B))  # the only copy became default
+    plugin.refresh(ctx)
+    wait(400)
+    assert not plugin.split.running
+    assert plugin.tile_subtitle(ctx) == "Gerät wählen"
 
 
-def test_delay_slider_applies_after_it_settles(qapp, pulse, tmp_path):
-    plugin, ctx = make_plugin(tmp_path)
+def test_detail_page_lists_all_but_the_default_output(qapp, tmp_path, monkeypatch):
+    plugin, ctx, _ = make_plugin(tmp_path, monkeypatch)
     page = plugin.create_widget(ctx)
     page.show()
     wait(200)
-    page.rows[A].delay_slider.user_changed.emit(30)
-    page.rows[A].delay_slider.user_changed.emit(45)
+    assert list(page.rows) == [B, C]
+    page.rows[B].switch.click()
+    assert B in plugin.selected(ctx)
+    page.rows[B].slider.user_changed.emit(40)
+    assert ctx.settings["volumes"][B] == 0.4
+    page.rows[C].delay_slider.user_changed.emit(30)
+    page.rows[C].delay_slider.user_changed.emit(45)
     assert "delays" not in ctx.settings  # debounced
     wait(500)
-    assert ctx.settings["delays"][A] == 45
+    assert ctx.settings["delays"][C] == 45
+    page.hide()
 
-
-def test_slider_respects_range_and_step(qapp):
-    slider = Slider()
-    slider.setRange(0, 600)
-    slider.setSingleStep(5)
-    slider.resize(209, 26)
-    slider.show()
-    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(104, 13))
-    assert slider.value() % 5 == 0 and 270 <= slider.value() <= 330

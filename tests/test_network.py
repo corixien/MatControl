@@ -1,11 +1,15 @@
+import base64
+import re
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtWidgets import QApplication
 
 from conftest import wait
-from matcontrol import network, runner
+from matcontrol import network
 from matcontrol.config import Config
 from matcontrol.plugin_base import PluginContext
 from matcontrol.plugins import network as network_plugin
@@ -16,42 +20,73 @@ def qapp():
     return QApplication.instance() or QApplication(sys.argv)
 
 
-@pytest.fixture
-def no_pkexec(monkeypatch):
-    monkeypatch.setattr(runner, "privileged_argv", lambda command: ["sh", "-c", command])
+def interfaces(**up):
+    """psutil-like data: name -> (is up, IPv4 address or None)."""
+    stats, addresses = {}, {}
+    for name, (is_up, ip) in up.items():
+        stats[name] = SimpleNamespace(isup=is_up)
+        if ip:
+            addresses[name] = [SimpleNamespace(family=network.socket.AF_INET, address=ip)]
+    return stats, addresses
+
+
+def set_interfaces(monkeypatch, **up):
+    stats, addresses = interfaces(**up)
+    monkeypatch.setattr(network.psutil, "net_if_stats", lambda: stats)
+    monkeypatch.setattr(network.psutil, "net_if_addrs", lambda: addresses)
+
+
+def test_describe_state():
+    assert network.describe_state("connected") == "Verbunden"
+    assert network.describe_state("disconnected\n") == "Getrennt"
+    assert network.describe_state("") == "Unbekannt"
+    assert network.describe_state("weird") == "Weird"
+
+
+def test_connected_needs_an_up_interface_with_an_address(monkeypatch):
+    set_interfaces(monkeypatch, **{"Wi-Fi": (True, "192.168.1.20"), "Loopback": (True, "127.0.0.1")})
+    assert network.current_state() == "connected"
+
+
+def test_disconnected_without_address_or_when_down(monkeypatch):
+    set_interfaces(monkeypatch, **{"Ethernet": (True, None), "Wi-Fi": (False, "192.168.1.20")})
+    assert network.current_state() == "disconnected"
+    set_interfaces(monkeypatch, **{"Ethernet": (True, "169.254.3.4"), "Loopback": (True, "127.0.0.1")})
+    assert network.current_state() == "disconnected"  # self-assigned address: no real connection
+
+
+def test_elevated_command_carries_the_script_encoded(monkeypatch):
+    command = network.elevated_command("echo hi")
+    encoded = re.search(r"'-EncodedCommand', '([A-Za-z0-9+/=]+)'", command).group(1)
+    assert base64.b64decode(encoded).decode("utf-16-le") == "echo hi"
+    assert f"exit {network.CANCELLED}" in command  # dismissed UAC dialog has its own exit code
+
+
+def test_restart_returns_the_exit_code(monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        return subprocess.CompletedProcess(argv, 7, "", "")
+
+    monkeypatch.setattr(network.subprocess, "run", fake_run)
+    assert network.restart_adapters() == 7
+    assert seen["argv"][0] == "powershell.exe" and "-Command" in seen["argv"]
+
+
+def slow(code, seconds):
+    """A stand-in for restart_adapters that takes a while (runs in a worker thread: no Qt calls)."""
+
+    def run():
+        time.sleep(seconds)
+        return code
+
+    return run
 
 
 def make_plugin(tmp_path, monkeypatch, state="connected"):
     monkeypatch.setattr(network, "current_state", lambda: state)
     return network_plugin.NetworkPlugin(), PluginContext(Config(tmp_path / "c.json"), "network")
-
-
-def test_describe_state():
-    assert network.describe_state("connected\n") == "Verbunden"
-    assert network.describe_state("connected (site only)") == "Verbunden"
-    assert network.describe_state("disconnected") == "Getrennt"
-    assert network.describe_state("connecting") == "Verbindet …"
-    assert network.describe_state("") == "Unbekannt"
-    assert network.describe_state("weird") == "Weird"
-
-
-def test_current_state_parses_nmcli(monkeypatch):
-    monkeypatch.setattr(
-        network.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "connected\n", "")
-    )
-    assert network.current_state() == "connected"
-
-
-def test_current_state_raises_when_nmcli_fails(monkeypatch):
-    monkeypatch.setattr(
-        network.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 8, "", "NetworkManager is not running.\n")
-    )
-    with pytest.raises(RuntimeError, match="not running"):
-        network.current_state()
-
-
-def test_command_starts_even_if_stop_fails():
-    assert network_plugin.COMMAND == "systemctl stop NetworkManager; systemctl start NetworkManager"
 
 
 def test_tile_shows_connection_state(qapp, tmp_path, monkeypatch):
@@ -61,7 +96,7 @@ def test_tile_shows_connection_state(qapp, tmp_path, monkeypatch):
     assert plugin.tile_subtitle(ctx) == "Getrennt"
 
 
-def test_tile_reports_unreachable_network_manager(qapp, tmp_path, monkeypatch):
+def test_tile_reports_unreadable_state(qapp, tmp_path, monkeypatch):
     def broken():
         raise RuntimeError("weg")
 
@@ -69,59 +104,61 @@ def test_tile_reports_unreachable_network_manager(qapp, tmp_path, monkeypatch):
     plugin, ctx = network_plugin.NetworkPlugin(), PluginContext(Config(tmp_path / "c.json"), "network")
     plugin.tile_active(ctx)
     wait(150)
-    assert plugin.tile_subtitle(ctx) == "NetworkManager nicht erreichbar"
+    assert plugin.tile_subtitle(ctx) == "Netzwerk nicht erreichbar"
 
 
-def test_restart_is_active_until_the_commands_finish(qapp, tmp_path, monkeypatch, no_pkexec):
+def test_restart_is_active_until_done(qapp, tmp_path, monkeypatch):
     plugin, ctx = make_plugin(tmp_path, monkeypatch)
-    monkeypatch.setattr(network_plugin, "COMMAND", "echo stopping; sleep 0.3; echo starting")
-    plugin.tile_active(ctx)
-    wait(150)
+    monkeypatch.setattr(network, "restart_adapters", slow(0, 0.3))
     plugin.toggle(ctx)
     assert plugin.tile_active(ctx) is True
     assert plugin.tile_subtitle(ctx) == "Wird neu gestartet …"
-    wait(900)
+    wait(700)
     assert plugin.tile_active(ctx) is False
-    assert "stopping" in plugin.log and "starting" in plugin.log and plugin.log[-1] == "Fertig."
-    assert plugin.tile_subtitle(ctx) == "Verbunden"
+    assert plugin.last_result is None and plugin.tile_subtitle(ctx) == "Verbunden"
 
 
-def test_second_restart_is_ignored_while_running(qapp, tmp_path, monkeypatch, no_pkexec):
+def test_second_restart_is_ignored_while_running(qapp, tmp_path, monkeypatch):
+    calls = []
     plugin, ctx = make_plugin(tmp_path, monkeypatch)
-    monkeypatch.setattr(network_plugin, "COMMAND", "echo once; sleep 0.3")
-    plugin.toggle(ctx)
-    plugin.toggle(ctx)
-    wait(800)
-    assert list(plugin.log).count("once") == 1
+    def counted():
+        calls.append(1)
+        return slow(0, 0.2)()
 
-
-def test_failed_restart_and_cancelled_dialog(qapp, tmp_path, monkeypatch, no_pkexec):
-    plugin, ctx = make_plugin(tmp_path, monkeypatch)
-    monkeypatch.setattr(network_plugin, "COMMAND", "exit 4")
+    monkeypatch.setattr(network, "restart_adapters", counted)
+    plugin.toggle(ctx)
     plugin.toggle(ctx)
     wait(500)
-    assert plugin.tile_subtitle(ctx) == "Fehlgeschlagen (Code 4)"
-    monkeypatch.setattr(network_plugin, "COMMAND", "exit 126")
-    plugin.toggle(ctx)
-    wait(500)
-    assert plugin.tile_subtitle(ctx) == "Abgebrochen"
+    assert calls == [1]
 
 
-def test_successful_restart_clears_an_earlier_error(qapp, tmp_path, monkeypatch, no_pkexec):
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [(5, "Fehlgeschlagen (Code 5)"), (network.CANCELLED, "Abgebrochen")],
+)
+def test_failed_and_cancelled_restart_are_reported(qapp, tmp_path, monkeypatch, code, text):
     plugin, ctx = make_plugin(tmp_path, monkeypatch)
-    plugin.last_result = "Fehlgeschlagen (Code 4)"
-    monkeypatch.setattr(network_plugin, "COMMAND", "true")
+    monkeypatch.setattr(network, "restart_adapters", lambda: code)
     plugin.toggle(ctx)
-    wait(500)
+    wait(400)
+    assert plugin.tile_subtitle(ctx) == text
+
+
+def test_successful_restart_clears_an_earlier_error(qapp, tmp_path, monkeypatch):
+    plugin, ctx = make_plugin(tmp_path, monkeypatch)
+    plugin.last_result = "Fehlgeschlagen (Code 5)"
+    monkeypatch.setattr(network, "restart_adapters", lambda: 0)
+    plugin.toggle(ctx)
+    wait(300)
     assert plugin.last_result is None
 
 
-def test_detail_page_button_restarts_and_shows_log(qapp, tmp_path, monkeypatch, no_pkexec):
+def test_detail_page_button_restarts(qapp, tmp_path, monkeypatch):
     plugin, ctx = make_plugin(tmp_path, monkeypatch)
-    monkeypatch.setattr(network_plugin, "COMMAND", "echo from-page")
+    monkeypatch.setattr(network, "restart_adapters", slow(0, 0.1))
     page = plugin.create_widget(ctx)
     page.show()
     page.button.click()
-    wait(500)
-    assert "from-page" in page.log_view.toPlainText()
+    assert not page.button.isEnabled()
+    wait(400)
     assert page.button.isEnabled()

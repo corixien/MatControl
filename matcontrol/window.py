@@ -1,7 +1,7 @@
 import time
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QHideEvent, QResizeEvent
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QHideEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QGridLayout,
@@ -21,7 +21,9 @@ COLUMNS = 4  # grid cells; a normal tile spans 2 columns x 1 row
 SHOW_MS = 340
 HIDE_MS = 260
 OVERSHOOT = 24  # extra distance so no sub-pixel edge of the panel stays visible when closed
-SETTLE_MS = 100  # after the window is exposed, give KWin time to place it
+EDGE_GAP = 10  # popup distance from the taskbar (or from the top edge when the taskbar sits on top)
+EDGE_MARGIN = 8  # popup distance from the right screen edge
+SETTLE_MS = 100  # after the window is exposed, give it a moment to settle
 MAX_STEP_S = 1 / 30  # a stall (window mapping, placement) delays the slide instead of skipping it
 GRACE_S = 0.6  # ignore focus loss right after opening (compositor may bounce activation)
 
@@ -121,6 +123,7 @@ class MainWindow(QMainWindow):
         self.hide_on_close = False  # set by the app when a tray icon exists
         self.last_hidden = 0.0  # time.monotonic() of the last hide, for tray click races
         self._hiding = False
+        self._from_top = False  # taskbar on top: the popup hangs down from the top edge instead
         self._opened_at = 0.0
         self._show_token = 0
 
@@ -128,8 +131,11 @@ class MainWindow(QMainWindow):
         self.panel = holder.panel
         self.setCentralWidget(holder)
         if popup:
-            # Frameless slide-down popup; the KWin script in kwin/ places it under the panel.
-            self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+            # Frameless popup at the taskbar corner, sliding in from the taskbar's side.
+            # on top: Windows does not always activate a window that another process asks to show
+            self.setWindowFlags(
+                Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             self.resize(460, 420)
         else:
@@ -226,7 +232,8 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
             return
-        self.panel.move(0, self._hidden_y())  # fully above, invisible until the slide starts
+        self._place()
+        self.panel.move(0, self._hidden_y())  # fully outside the window, invisible until the slide starts
         self.show()
         self.raise_()
         self.activateWindow()
@@ -264,8 +271,20 @@ class MainWindow(QMainWindow):
         elif not self.isVisible() and time.monotonic() - self.last_hidden > 0.25:
             self.show_animated()
 
+    def _place(self) -> None:
+        """Right edge of the primary screen (the tray is there by default), next to the taskbar: above
+        it at the bottom, or below it when the taskbar sits on top."""
+        screen = QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self._from_top = area.top() > screen.geometry().top()
+        x = area.right() - self.width() - EDGE_MARGIN + 1
+        y = area.top() + EDGE_GAP if self._from_top else area.bottom() - self.height() - EDGE_GAP + 1
+        self.move(x, y)
+
     def _hidden_y(self) -> int:
-        return -(self.height() + OVERSHOOT)
+        """Panel offset outside the window, on the side the popup came from."""
+        distance = self.height() + OVERSHOOT
+        return -distance if self._from_top else distance
 
     def _slide(self, end_y: int, duration: int, curve: QEasingCurve.Type) -> None:
         self._slide_anim.stop()

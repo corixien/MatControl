@@ -12,7 +12,7 @@ from ..widgets import Button
 class ExamplePlugin(Plugin):
     id = "example"
     name = "Beispiel"
-    icon = "applications-system"
+    icon = "settings"
     order = 900
 
     # Home tile: on/off color and status line.

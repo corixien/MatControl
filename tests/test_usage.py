@@ -44,10 +44,11 @@ def test_pace_target():
     assert usage.pace_target(None) is None
 
 
-def test_tile_sits_under_system_tile():
+def test_tile_follows_the_other_tiles():
     plugins, errors = discover()
     placed = place_tiles(plugins)
-    assert not errors and placed["system"] == (0, 2) and placed["usage"] == (2, 2)
+    assert not errors and placed["audiosplit"] == (0, 0) and placed["network"] == (0, 2)
+    assert placed["usage"] == (1, 0)  # second row, after the 2x1 tiles of the first row
 
 
 def make_ctx(tmp_path):
@@ -114,19 +115,24 @@ def test_click_launches_desktop_app(qapp, tmp_path, monkeypatch):
     from matcontrol.plugin_base import PluginContext
 
     launched = []
-    monkeypatch.setattr(usage_plugin, "find_desktop_app", lambda: "/usr/bin/claude-desktop")
+    monkeypatch.setattr(usage_plugin, "find_desktop_app", lambda: "C:/Apps/claude-desktop.exe")
     monkeypatch.setattr(usage_plugin.QProcess, "startDetached", lambda program, args: launched.append(program) or True)
     ctx = PluginContext(Config(tmp_path / "c.json"), "usage")
     closed = []
     ctx.close_requested.connect(lambda: closed.append(1))
     usage_plugin.PLUGIN.tile = None
     usage_plugin.PLUGIN.tile_clicked(ctx)
-    assert launched == ["/usr/bin/claude-desktop"] and closed
+    assert launched == ["C:/Apps/claude-desktop.exe"] and closed
+
+
+def test_desktop_app_is_found_under_its_store_alias_name(monkeypatch):
+    monkeypatch.setattr(usage_plugin.shutil, "which", lambda name: None if name == "claude-desktop" else f"C:/{name}")
+    assert usage_plugin.find_desktop_app() == "C:/claude-desktop-msstore"
 
 
 def test_click_starts_the_sign_in_when_logged_out(qapp, tmp_path, monkeypatch):
     launched = []
-    monkeypatch.setattr(usage_plugin.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(usage_plugin.shutil, "which", lambda name: f"C:/bin/{name}.cmd")
     monkeypatch.setattr(usage_plugin.QProcess, "startDetached", lambda program, args: launched.append((program, args)) or True)
     ctx = make_ctx(tmp_path)
     closed = []
@@ -134,8 +140,10 @@ def test_click_starts_the_sign_in_when_logged_out(qapp, tmp_path, monkeypatch):
     tile = usage_plugin.PLUGIN.create_tile(ctx)
     tile._fetched(None, usage.LOGGED_OUT)
     usage_plugin.PLUGIN.tile_clicked(ctx)
-    assert launched == [("/usr/bin/konsole", ["-e", "/usr/bin/claude", "auth", "login"])] and closed
+    assert launched == [
+        ("cmd.exe", ["/c", "start", usage_plugin.LOGIN_TITLE, "cmd.exe", "/k", "C:/bin/claude.cmd", "auth", "login"])
+    ] and closed
     tile._fetched(usage.WeeklyUsage(1.0, datetime.now(timezone.utc) + timedelta(days=1)), None)
     launched.clear()
     usage_plugin.PLUGIN.tile_clicked(ctx)
-    assert launched == [("/usr/bin/claude-desktop", [])]
+    assert launched == [("C:/bin/claude-desktop.cmd", [])]

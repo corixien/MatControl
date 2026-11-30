@@ -3,7 +3,6 @@
 import shutil
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 from PySide6.QtCore import QProcess, QTimer
 from PySide6.QtWidgets import QVBoxLayout, QWidget
@@ -11,37 +10,35 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from ..plugin_base import Plugin, PluginContext
 from ..tasks import run_in_thread
 from ..usage import UsageError, WeeklyUsage, fetch_weekly_usage, format_reset, pace_target
-from .system import MetricRow
+from ..widgets import MetricRow
 
 REFRESH_S = 300  # the endpoint is undocumented and rate limited: ask rarely
 RETRY_S = 30  # after a failure that may fix itself (offline, logged in again, token renewed)
 CHECK_MS = 30_000
 FIRST_CHECK_MS = 200
-DESKTOP_APPS = ("claude-desktop",)
-TERMINALS = ("konsole", "gnome-terminal", "xterm")
-LOGIN_ARGS = ["auth", "login"]
+DESKTOP_APPS = ("claude-desktop", "claude-desktop-msstore")  # the Microsoft Store build has its own alias name
+LOGIN_TITLE = "MatControl: Claude Anmeldung"
 
 
 def find_desktop_app() -> str | None:
     for name in DESKTOP_APPS:
-        path = shutil.which(name)
+        path = shutil.which(name)  # finds .exe and app execution aliases
         if path:
             return path
     return None
 
 
 def find_claude() -> str | None:
-    return shutil.which("claude") or (str(p) if (p := Path.home() / ".local" / "bin" / "claude").exists() else None)
+    return shutil.which("claude")  # claude.cmd / claude.exe on PATH
 
 
 def start_login() -> bool:
-    """`claude auth login` in a terminal window: it opens the browser and asks for the code if needed."""
+    """`claude auth login` in its own console window: it opens the browser and asks for the code if needed."""
     claude = find_claude()
-    for name in TERMINALS:
-        terminal = shutil.which(name)
-        if claude and terminal:
-            return QProcess.startDetached(terminal, ["-e", claude, *LOGIN_ARGS])
-    return False
+    if not claude:
+        return False
+    # cmd /k keeps the window open after the login so the result stays readable
+    return QProcess.startDetached("cmd.exe", ["/c", "start", LOGIN_TITLE, "cmd.exe", "/k", claude, "auth", "login"])
 
 
 class UsageTile(QWidget):
@@ -59,7 +56,10 @@ class UsageTile(QWidget):
         self._fetched_at = 0.0
         self._interval = REFRESH_S
         self._fetching = False
-        self.row = MetricRow("Claude Woche", dim_left=False)
+        self.row = MetricRow("Claude Woche")
+        bold = self.row.left.font()
+        bold.setBold(True)
+        self.row.left.setFont(bold)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -136,7 +136,7 @@ class UsageTile(QWidget):
 class UsagePlugin(Plugin):
     id = "usage"
     name = "Claude Nutzung"
-    order = 40  # after the other 2x1 tiles: flows into the cell under the System tile
+    order = 40  # after the other tiles
     has_detail = False
 
     tile: UsageTile | None = None

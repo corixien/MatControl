@@ -9,26 +9,19 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .config import Config
+from .icons import svg_icon
 from .plugin_loader import discover
 from .window import MainWindow
 
 ICON_PATH = Path(__file__).parent / "data" / "matcontrol.svg"
-SOCKET_NAME = "matcontrol"
-TRAY_RETRIES = 60  # autostart can run before the panel (and its tray) exists
-
-
-ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
+SOCKET_NAME = "matcontrol"  # a local socket (named pipe on Windows) for the second launch
+TRAY_RETRIES = 60  # autostart can run before the notification area (and its tray) exists
 
 
 def app_icon() -> QIcon:
-    """The app icon as pixmaps, deliberately without a theme name: the tray (StatusNotifier) sends
-    a name to the panel when there is one, and the panel shows nothing if its icon theme cannot
-    resolve it. Pixmaps always render."""
-    source = QIcon(str(ICON_PATH))
-    icon = QIcon()
-    for size in ICON_SIZES:
-        icon.addPixmap(source.pixmap(size, size))
-    return icon
+    """The app icon as pixmaps, deliberately without a theme name: a tray icon given by name is
+    looked up in the icon theme, pixmaps always render."""
+    return svg_icon(ICON_PATH)
 
 
 def socket_name() -> str:
@@ -93,7 +86,6 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     app = QApplication(sys.argv)
     app.setApplicationName("MatControl")
-    app.setDesktopFileName("matcontrol")  # Wayland app_id, matched by the KWin script
     app.setWindowIcon(app_icon())
     app.setQuitOnLastWindowClosed(False)
 
@@ -109,7 +101,7 @@ def main() -> int:
     window.hide_on_close = holder["tray"] is not None
 
     if holder["tray"] is None and minimized:
-        # started at login: wait for the panel's tray instead of opening a window
+        # started at login: wait for the tray instead of opening a window
         retries = {"left": TRAY_RETRIES}
         timer = QTimer(app)
         timer.setInterval(1000)

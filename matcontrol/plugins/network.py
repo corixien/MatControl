@@ -1,61 +1,46 @@
-"""Network: restart NetworkManager (stop, then start), e.g. after plugging in an LTE stick.
+"""Network: shows the connection state; restarts all active adapters (admin rights via the UAC dialog).
 
 Tile: the icon inverts while the restart runs; the status line shows the connection state.
-Clicking the icon (or the switch on the detail page) restarts. Runs through pkexec (Polkit dialog).
+Clicking the icon (or the switch on the detail page) restarts. Windows asks for admin rights (UAC).
 """
 
 import time
-from collections import deque
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFontDatabase, QTextCursor
-from PySide6.QtWidgets import QLabel, QPlainTextEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from .. import network, theme
 from ..plugin_base import Plugin, PluginContext
-from ..runner import POLKIT_DISMISSED, CommandRunner
 from ..tasks import run_in_thread
 from ..widgets import Button
 
-# `;` not `&&`: the start must run even when the stop reports an error, or the network stays down.
-COMMAND = "systemctl stop NetworkManager; systemctl start NetworkManager"
 STATE_STALE_S = 10.0
-RECHECK_DELAY_MS = 3000  # NetworkManager needs a moment to bring the connection back
-LOG_LINES = 200
+RECHECK_DELAY_MS = 3000  # the adapters need a moment to come back
 
 
 class NetworkPlugin(Plugin):
     id = "network"
     name = "Netzwerk"
-    icon = "network-wired"
+    icon = "network"
     order = 30
 
     def __init__(self) -> None:
-        self.state: str | None = None  # raw nmcli state
+        self.state: str | None = None  # "connected" / "disconnected"
         self.state_error: str | None = None
         self.last_result: str | None = None  # "Abgebrochen" / "Fehlgeschlagen (Code N)" until the next restart
-        self.log: deque[str] = deque(maxlen=LOG_LINES)
-        self._runner: CommandRunner | None = None
         self._ctx: PluginContext | None = None
         self._state_at = 0.0
         self._fetching = False
-
-    @property
-    def runner(self) -> CommandRunner:
-        if self._runner is None:
-            self._runner = CommandRunner()
-            self._runner.line.connect(self.log.append)
-            self._runner.finished.connect(self._finished)
-        return self._runner
+        self._running = False
 
     @property
     def running(self) -> bool:
-        return self._runner is not None and self._runner.running
+        return self._running
 
     # connection state
 
     def refresh_state(self, ctx: PluginContext) -> None:
-        if self._fetching or self.running:
+        if self._fetching or self._running:
             return
         self._fetching = True
         run_in_thread(network.current_state, lambda result, error: self._state_ready(ctx, result, error))
@@ -74,17 +59,17 @@ class NetworkPlugin(Plugin):
     # tile
 
     def tile_active(self, ctx: PluginContext) -> bool | None:
-        if not self.running and time.monotonic() - self._state_at > STATE_STALE_S:
+        if not self._running and time.monotonic() - self._state_at > STATE_STALE_S:
             self.refresh_state(ctx)
-        return self.running
+        return self._running
 
     def tile_subtitle(self, ctx: PluginContext) -> str:
-        if self.running:
+        if self._running:
             return "Wird neu gestartet …"
         if self.last_result:
             return self.last_result
         if self.state_error:
-            return "NetworkManager nicht erreichbar"
+            return "Netzwerk nicht erreichbar"
         if self.state is None:
             return "Prüfe …"
         return network.describe_state(self.state)
@@ -95,31 +80,28 @@ class NetworkPlugin(Plugin):
     # restart
 
     def restart(self, ctx: PluginContext) -> None:
-        if self.running:
+        if self._running:
             return
         self._ctx = ctx
+        self._running = True
         self.last_result = None
-        self.log.clear()
-        runner = self.runner
-        runner.started.emit()
-        runner.line.emit(f"$ {COMMAND}")
-        runner.start(COMMAND)
         ctx.notify_changed()
+        run_in_thread(network.restart_adapters, lambda code, error: self._finished(ctx, code, error))
 
-    def _finished(self, code: int) -> None:
-        ctx = self._ctx
-        if code == 0:
-            self.last_result, message = None, "Fertig."
-        elif code in POLKIT_DISMISSED:
-            self.last_result, message = "Abgebrochen", "Abgebrochen (keine Berechtigung)."
+    def _finished(self, ctx: PluginContext, code: int | None, error: Exception | None) -> None:
+        self._running = False
+        if error is not None:
+            self.last_result = "Fehlgeschlagen"
+        elif code == 0:
+            self.last_result = None
+        elif code == network.CANCELLED:
+            self.last_result = "Abgebrochen"
         else:
-            self.last_result, message = f"Fehlgeschlagen (Code {code})", f"Fehlgeschlagen (Code {code})."
-        self.runner.line.emit(message)
+            self.last_result = f"Fehlgeschlagen (Code {code})"
         self._state_at = 0.0
-        if ctx is not None:
-            ctx.notify_changed()
-            self.refresh_state(ctx)
-            QTimer.singleShot(RECHECK_DELAY_MS, lambda: self.refresh_state(ctx))
+        ctx.notify_changed()
+        self.refresh_state(ctx)
+        QTimer.singleShot(RECHECK_DELAY_MS, lambda: self.refresh_state(ctx))
 
     # detail page
 
@@ -137,35 +119,23 @@ class NetworkPage(QWidget):
         palette = self.status.palette()
         palette.setColor(self.status.foregroundRole(), theme.TEXT_DIM)
         self.status.setPalette(palette)
+        hint = QLabel("Startet alle aktiven Netzwerkadapter neu. Windows fragt nach Administratorrechten.")
+        hint.setWordWrap(True)
+        hint.setPalette(palette)
 
-        self.button = Button("NetworkManager neu starten", primary=True)
+        self.button = Button("Netzwerk neu starten", primary=True)
         self.button.clicked.connect(lambda: plugin.restart(ctx))
-
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(LOG_LINES)
-        self.log_view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.log_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # wheel scrolling only
-        self.log_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)  # long lines wrap, never scroll sideways
-        self.log_view.setPlaceholderText("Ausgabe erscheint hier")
-        self.log_view.setPlainText("\n".join(plugin.log))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(self.status)
+        layout.addWidget(hint)
         layout.addWidget(self.button)
-        layout.addWidget(self.log_view, 1)
+        layout.addStretch(1)
 
-        plugin.runner.started.connect(self.log_view.clear)
-        plugin.runner.line.connect(self._append)
         ctx.changed.connect(self._update)
         self._update()
-
-    def _append(self, text: str) -> None:
-        self.log_view.appendPlainText(text)
-        self.log_view.moveCursor(QTextCursor.MoveOperation.End)
 
     def _update(self) -> None:
         self.status.setText(self.plugin.tile_subtitle(self.ctx))

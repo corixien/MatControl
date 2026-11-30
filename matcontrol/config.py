@@ -7,8 +7,8 @@ def config_path() -> Path:
     override = os.environ.get("MATCONTROL_CONFIG_DIR")
     if override:
         return Path(override) / "config.json"
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "matcontrol" / "config.json"
+    base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    return base / "MatControl" / "config.json"
 
 
 class Config:

@@ -5,6 +5,7 @@ so a plugin looks and moves like the rest of the app.
 """
 
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -34,8 +35,20 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .icons import svg_icon
 from .plugin_base import Plugin, PluginContext
 from .theme import mix
+
+
+ICON_DIR = Path(__file__).parent / "data" / "icons"
+
+
+def icon_for(name: str) -> QIcon:
+    """Bundled monochrome SVG icon by name (Windows has no icon theme)."""
+    bundled = ICON_DIR / f"{name}.svg"
+    if not bundled.exists():
+        raise FileNotFoundError(f"no icon {name!r} in {ICON_DIR}; add matcontrol/data/icons/{name}.svg")
+    return svg_icon(bundled)
 
 
 def toggle_plugin(plugin: Plugin, ctx: PluginContext) -> None:
@@ -144,7 +157,7 @@ class IconButton(_Hoverable, QAbstractButton):
 
     def __init__(self, icon_name: str, icon_size: int = 22, diameter: int = 40):
         super().__init__()
-        self._icon = QIcon.fromTheme(icon_name)
+        self._icon = icon_for(icon_name)
         self._icon_size = icon_size
         self.setFixedSize(diameter, diameter)
         self._init_hover()
@@ -295,6 +308,78 @@ class Button(_Hoverable, QPushButton):
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
 
 
+class Meter(QWidget):
+    """Thin progress bar; the fill glides to each new value. An optional marker line shows a target."""
+
+    MARKER_WIDTH = 2
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(6)
+        self.level = Fader(self, 500)
+        self.marker = Fader(self, 500)
+        self.has_marker = False
+
+    def set_fraction(self, fraction: float) -> None:
+        self.level.to(max(0.0, min(1.0, fraction)))
+
+    def set_marker(self, fraction: float | None) -> None:
+        """Thin full-height line at `fraction` of the bar; None hides it."""
+        self.has_marker = fraction is not None
+        if fraction is not None:
+            self.marker.to(max(0.0, min(1.0, fraction)))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        radius = self.height() / 2
+        p.setBrush(theme.TRACK_OFF)
+        p.drawRoundedRect(QRectF(self.rect()), radius, radius)
+        p.setBrush(theme.ON)
+        width = max(self.height(), self.width() * self.level.value) if self.level.value > 0 else 0
+        p.drawRoundedRect(QRectF(0, 0, width, self.height()), radius, radius)
+        if self.has_marker:
+            x = min(self.width() - self.MARKER_WIDTH, self.marker.value * self.width())
+            p.setBrush(theme.TEXT)
+            p.drawRect(QRectF(x, 0, self.MARKER_WIDTH, self.height()))
+
+
+class MetricRow(QWidget):
+    """Left text and right text on top, bar below. The labels ignore their text width: changing
+    numbers must never change the width of the tile."""
+
+    def __init__(self, left: str) -> None:
+        super().__init__()
+        self.left = QLabel(left)
+        self.right = QLabel("–")
+        for label in (self.left, self.right):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bold = self.right.font()
+        bold.setBold(True)
+        self.right.setFont(bold)
+        self.meter = Meter()
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(self.left, 1)
+        header.addWidget(self.right, 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        layout.addLayout(header)
+        layout.addWidget(self.meter)
+
+    def show_value(self, text: str, fraction: float, left: str | None = None, marker: float | None = None) -> None:
+        self.right.setText(text)
+        self.meter.set_marker(marker)
+        if left is not None:
+            self.left.setText(left)
+        self.meter.set_fraction(fraction)
+
+
 class Card(QFrame):
     """Rounded clickable surface with animated hover/press. Base of every home tile."""
 
@@ -407,7 +492,7 @@ class DetailPage(QWidget):
         self.plugin = plugin
         self.ctx = ctx
 
-        back_button = IconButton("go-previous", 20, 36)
+        back_button = IconButton("back", 20, 36)
         back_button.clicked.connect(self.back)
 
         title = QLabel(plugin.name)
